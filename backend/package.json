@@ -1,0 +1,15 @@
+{
+  "name": "skroef-backend",
+  "version": "0.1.0",
+  "description": "Skroef ride dispatch, pass ledger, and telemetry API for Tshwane",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "pg": "^8.13.1",
+    "socket.io": "^4.8.1"
+  }
+}

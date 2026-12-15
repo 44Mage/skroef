@@ -22,16 +22,28 @@ const PASS_DURATION_DAYS = {
   weekly: 7
 };
 
-function calculateFareZar(distanceKm = 1, serviceType = "ride", hasActivePass = true) {
+const DEFAULT_CUT_RATE = Number(process.env.PLATFORM_CUT_RATE || 0.10);
+
+function calculateFareZar(distanceKm = 1, serviceType = "ride", opts = {}) {
   const km = Math.max(0.5, Number(distanceKm) || 1);
   const base = serviceType === "parcel" ? 25 : 20;
   const perKm = serviceType === "parcel" ? 9 : 8;
   const totalZar = Math.round(base + km * perKm);
-  const platformCutZar = hasActivePass ? 0 : Math.round(totalZar * 0.15);
+
+  const billingMode = opts.billingMode || "pass";
+  const hasActivePass = Boolean(opts.hasActivePass);
+  const cutRate = Number.isFinite(opts.cutRate) ? opts.cutRate : DEFAULT_CUT_RATE;
+
+  const chargesPercentage = billingMode === "percentage" || !hasActivePass;
+  const platformCutZar = chargesPercentage ? Math.round(totalZar * cutRate) : 0;
+
   return {
     currency: "ZAR",
     distance_km: km,
     service_type: serviceType,
+    billing_mode: billingMode,
+    has_active_pass: hasActivePass,
+    cut_rate: chargesPercentage ? cutRate : 0,
     fare_zar: totalZar,
     platform_cut_zar: platformCutZar,
     driver_net_zar: totalZar - platformCutZar
@@ -52,40 +64,109 @@ async function driverHasActivePass(driverId) {
   return rows.length > 0;
 }
 
+async function getDriverBillingContext(driverId) {
+  if (!driverId) {
+    return { billingMode: "pass", hasActivePass: false };
+  }
+  const { rows } = await pool.query(
+    "SELECT id, billing_mode FROM drivers WHERE id = $1",
+    [driverId]
+  );
+  if (rows.length === 0) {
+    return { billingMode: "pass", hasActivePass: false };
+  }
+  const activePass = await driverHasActivePass(driverId);
+  return {
+    billingMode: rows[0].billing_mode || "pass",
+    hasActivePass: activePass
+  };
+}
+
 app.get("/health", async (_req, res) => {
   try {
     const db = await testDbConnection();
-    res.json({ ok: true, service: "skroef-backend", zone: "Tshwane", db });
+    res.json({
+      ok: true,
+      service: "skroef-backend",
+      zone: "Tshwane",
+      default_cut_rate: DEFAULT_CUT_RATE,
+      db
+    });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
 });
 
 app.get("/api/fare-quote", (req, res) => {
-  const { distance_km, service_type, active_pass } = req.query;
-  const hasPass = active_pass === undefined ? true : active_pass === "true";
-  res.json(calculateFareZar(distance_km, service_type, hasPass));
+  const { distance_km, service_type, billing_mode, active_pass, cut_rate } = req.query;
+  const hasPass = active_pass === undefined ? false : active_pass === "true";
+  const parsedCut = cut_rate !== undefined ? Number(cut_rate) : DEFAULT_CUT_RATE;
+  res.json(
+    calculateFareZar(distance_km, service_type, {
+      billingMode: billing_mode || "pass",
+      hasActivePass: hasPass,
+      cutRate: parsedCut
+    })
+  );
 });
 
 app.post("/api/drivers", async (req, res) => {
   try {
-    const { full_name, phone, vehicle_reg, zone = "Tshwane" } = req.body;
+    const {
+      full_name,
+      phone,
+      vehicle_reg,
+      zone = "Tshwane",
+      billing_mode = "pass"
+    } = req.body;
+
     if (!full_name || !phone) {
       return res.status(400).json({ error: "full_name and phone are required" });
     }
+    if (!["pass", "percentage"].includes(billing_mode)) {
+      return res.status(400).json({ error: "billing_mode must be 'pass' or 'percentage'" });
+    }
 
     const { rows } = await pool.query(
-      `INSERT INTO drivers (full_name, phone, vehicle_reg, zone)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO drivers (full_name, phone, vehicle_reg, zone, billing_mode)
+       VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (phone) DO UPDATE
          SET full_name = EXCLUDED.full_name,
              vehicle_reg = COALESCE(EXCLUDED.vehicle_reg, drivers.vehicle_reg),
-             zone = COALESCE(EXCLUDED.zone, drivers.zone)
+             zone = COALESCE(EXCLUDED.zone, drivers.zone),
+             billing_mode = COALESCE(EXCLUDED.billing_mode, drivers.billing_mode)
        RETURNING *`,
-      [full_name, phone, vehicle_reg || null, zone]
+      [full_name, phone, vehicle_reg || null, zone, billing_mode]
     );
 
     res.status(201).json(rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch("/api/drivers/:id/billing-mode", async (req, res) => {
+  try {
+    const driverId = Number(req.params.id);
+    const { billing_mode } = req.body || {};
+
+    if (!["pass", "percentage"].includes(billing_mode)) {
+      return res.status(400).json({ error: "billing_mode must be 'pass' or 'percentage'" });
+    }
+
+    const { rows } = await pool.query(
+      `UPDATE drivers
+       SET billing_mode = $1
+       WHERE id = $2
+       RETURNING *`,
+      [billing_mode, driverId]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ error: "Driver not found" });
+    }
+
+    res.json(rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -136,8 +217,8 @@ app.post("/api/rides", async (req, res) => {
       return res.status(400).json({ error: "rider_phone, pickup_label, and dropoff_label are required" });
     }
 
-    const activePass = driver_id ? await driverHasActivePass(Number(driver_id)) : true;
-    const quote = calculateFareZar(distance_km, service_type, activePass);
+    const ctx = await getDriverBillingContext(driver_id ? Number(driver_id) : null);
+    const quote = calculateFareZar(distance_km, service_type, ctx);
     const fareCents = quote.fare_zar * 100;
     const platformFeeCents = quote.platform_cut_zar * 100;
     const driverNetCents = quote.driver_net_zar * 100;
@@ -180,9 +261,10 @@ app.patch("/api/rides/:id/complete", async (req, res) => {
 
     const ride = existing.rows[0];
     const assignedDriverId = driver_id || ride.driver_id;
-    const activePass = assignedDriverId ? await driverHasActivePass(Number(assignedDriverId)) : true;
+    const ctx = await getDriverBillingContext(assignedDriverId ? Number(assignedDriverId) : null);
     const fareZar = Math.round(Number(ride.fare_cents) / 100);
-    const platformCutZar = activePass ? 0 : Math.round(fareZar * 0.15);
+    const chargesPercentage = ctx.billingMode === "percentage" || !ctx.hasActivePass;
+    const platformCutZar = chargesPercentage ? Math.round(fareZar * DEFAULT_CUT_RATE) : 0;
     const platformFeeCents = platformCutZar * 100;
     const driverNetCents = Number(ride.fare_cents) - platformFeeCents;
 
@@ -216,8 +298,8 @@ io.on("connection", (socket) => {
 
   socket.on("ride:request", async (payload) => {
     const rideId = `SKR-${rideCounter++}`;
-    const hasPass = payload.driver_id ? await driverHasActivePass(Number(payload.driver_id)) : true;
-    const quote = calculateFareZar(payload.distance_km, payload.service_type, hasPass);
+    const ctx = await getDriverBillingContext(payload.driver_id ? Number(payload.driver_id) : null);
+    const quote = calculateFareZar(payload.distance_km, payload.service_type, ctx);
     const ride = {
       id: rideId,
       riderPhone: payload.rider_phone || "unknown",
